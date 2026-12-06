@@ -19,6 +19,13 @@ const GACHA_URL_PATTERNS = [
   /https:\/\/[^\s"'<>]+\/hk4e\/event\/[^\s"'<>]*gacha[^\s"'<>]*\/index\.html\?[^\s"'<>]+/g,
 ]
 
+// 日志行形如：[2026-12-07 01:21:51.168] web: 2 url: https://...
+// 该时间戳是本地时间，可精确到毫秒
+const LOG_TIME_PATTERN = /\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,3})?)\]/g
+
+// authkey 实际长度在数百字符量级，过短的视为被截断的错误结果
+const MIN_AUTHKEY_LENGTH = 64
+
 function findLogPath() {
   const localAppData = process.env.LOCALAPPDATA
   if (localAppData) {
@@ -31,6 +38,19 @@ function findLogPath() {
   const devPath = path.join(__dirname, '..', '..', 'output_log.txt')
   if (fs.existsSync(devPath)) return devPath
   return null
+}
+
+// 当前会话日志：游戏运行中持续写入，其 mtime 可用来判断游戏是否正在运行
+function getSessionLogPath() {
+  return findLogPath()
+}
+
+// 上一次会话的日志存档
+function getPrevLogPath() {
+  const logPath = findLogPath()
+  if (!logPath) return null
+  const prevPath = path.join(path.dirname(logPath), 'output_log.txt.last')
+  return prevPath !== logPath && fs.existsSync(prevPath) ? prevPath : null
 }
 
 function extractGamePath(logContent) {
@@ -91,7 +111,9 @@ function copyLockedFile(srcPath) {
 
 function extractUrlFromCache(cacheContent) {
   const matches = [...cacheContent.matchAll(CACHE_URL_PATTERN)]
-  return matches.length > 0 ? matches[matches.length - 1][0] : null
+  if (matches.length === 0) return null
+  const url = matches[matches.length - 1][0]
+  return isUsableGachaUrl(url) ? url : null
 }
 
 function fixAuthkeyEncoding(url) {
@@ -101,6 +123,18 @@ function fixAuthkeyEncoding(url) {
     return url.replace(`authkey=${match[1]}`, `authkey=${encoded}`)
   }
   return url
+}
+
+function isUsableGachaUrl(rawUrl) {
+  if (!rawUrl.includes('authkey=') || !rawUrl.includes('auth_appid=webview_gacha')) return false
+  let parsed
+  try {
+    parsed = new URL(rawUrl)
+  } catch (e) {
+    return false
+  }
+  if (!/\/hk4e\/event\//.test(parsed.pathname)) return false
+  return (parsed.searchParams.get('authkey') || '').length >= MIN_AUTHKEY_LENGTH
 }
 
 function parseAuthUrl(urlStr) {
@@ -126,83 +160,133 @@ function parseAuthUrl(urlStr) {
   }
 }
 
-function extractGachaUrlFromLog(logContent) {
+// 从 URL 位置向前回溯最近的日志时间戳，得到抽卡页被打开的时刻
+function findOpenedAt(content, urlIndex) {
+  LOG_TIME_PATTERN.lastIndex = 0
+  let last = null
+  let match
+  while ((match = LOG_TIME_PATTERN.exec(content)) !== null) {
+    if (match.index > urlIndex) break
+    last = match[1]
+  }
+  if (!last) return null
+  const parsed = Date.parse(last.replace(' ', 'T'))
+  return Number.isNaN(parsed) ? null : parsed
+}
+
+function extractGachaUrlWithTime(logContent) {
+  const candidates = []
   for (const pattern of GACHA_URL_PATTERNS) {
-    const matches = [...logContent.matchAll(pattern)]
-    if (matches.length > 0) return matches[matches.length - 1][0]
+    for (const match of logContent.matchAll(pattern)) {
+      candidates.push({ url: match[0], index: match.index })
+    }
   }
 
   // 兜底：按 authkey + webview_gacha 特征识别任意 hk4e 抽卡页面地址
-  const matches = [...logContent.matchAll(GENERIC_URL_PATTERN)]
-  for (let i = matches.length - 1; i >= 0; i--) {
-    const rawUrl = matches[i][0].replace(/[),;\]}'"]+$/, '')
-    if (!rawUrl.includes('authkey=') || !rawUrl.includes('auth_appid=webview_gacha')) continue
-    try {
-      const parsed = new URL(rawUrl)
-      if (!/\/hk4e\/event\//.test(parsed.pathname)) continue
-      return rawUrl
-    } catch (e) {}
+  for (const match of logContent.matchAll(GENERIC_URL_PATTERN)) {
+    candidates.push({ url: match[0].replace(/[),;\]}'"]+$/, ''), index: match.index })
+  }
+
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    const { url, index } = candidates[i]
+    if (!isUsableGachaUrl(url)) continue
+    return { url, openedAt: findOpenedAt(logContent, index) }
   }
 
   return null
 }
 
-function parseLog() {
-  const logPath = findLogPath()
-  console.log('[Genshin Parser] 日志路径:', logPath)
+function extractGachaUrlFromLog(logContent) {
+  const hit = extractGachaUrlWithTime(logContent)
+  return hit ? hit.url : null
+}
 
-  if (!logPath || !fs.existsSync(logPath)) {
+function readFile(filePath) {
+  try {
+    return fs.readFileSync(filePath, 'utf-8')
+  } catch (e) {
+    return null
+  }
+}
+
+function fromCache(sessionContent) {
+  const gamePath = extractGamePath(sessionContent)
+  if (!gamePath) return null
+
+  const data2Path = findData2File(gamePath)
+  if (!data2Path) return null
+
+  const tmpPath = copyLockedFile(data2Path)
+  if (!tmpPath) return null
+
+  try {
+    const cacheContent = readFile(tmpPath)
+    try { fs.unlinkSync(tmpPath) } catch (e) {}
+    if (!cacheContent) return null
+    const url = extractUrlFromCache(cacheContent)
+    return url ? { url, openedAt: null } : null
+  } catch (e) {
+    console.error('[Genshin Parser] 读取data_2失败:', e.message)
+    try { fs.unlinkSync(tmpPath) } catch (e2) {}
+    return null
+  }
+}
+
+function parseLog() {
+  const sessionPath = getSessionLogPath()
+  const prevPath = getPrevLogPath()
+  console.log('[Genshin Parser] 日志路径:', sessionPath)
+
+  if (!sessionPath) {
     return { error: '未找到output_log.txt，请确认游戏已运行过' }
   }
 
-  // 游戏每次启动会重写 output_log.txt，上一轮会话的记录保留在 output_log.txt.last
-  const logPaths = [logPath]
-  const prevLogPath = path.join(path.dirname(logPath), 'output_log.txt.last')
-  if (prevLogPath !== logPath && fs.existsSync(prevLogPath)) logPaths.push(prevLogPath)
+  const sessionContent = readFile(sessionPath)
+  if (!sessionContent) {
+    return { error: '无法读取output_log.txt' }
+  }
 
-  for (const currentLogPath of logPaths) {
-    let logContent = ''
-    try {
-      logContent = fs.readFileSync(currentLogPath, 'utf-8')
-    } catch (e) {
-      continue
+  // 1) 当前会话日志里写下的抽卡页地址：最新，且能拿到精确的打开时间
+  const sessionHit = extractGachaUrlWithTime(sessionContent)
+  if (sessionHit) {
+    const parsed = parseAuthUrl(sessionHit.url)
+    if (!parsed.error) {
+      console.log('[Genshin Parser] 从当前会话日志提取到URL')
+      return { ...parsed, source: 'session-log', session: true, logPath: sessionPath, openedAt: sessionHit.openedAt }
     }
+  }
 
-    const gamePath = extractGamePath(logContent)
-    console.log('[Genshin Parser] 游戏路径:', gamePath)
+  // 2) webCaches 缓存：可能是更早会话遗留，无法得知打开时间
+  const cacheHit = fromCache(sessionContent)
+  if (cacheHit) {
+    const parsed = parseAuthUrl(cacheHit.url)
+    if (!parsed.error) {
+      console.log('[Genshin Parser] 从data_2提取到URL')
+      return { ...parsed, source: 'webcache', session: false, logPath: null, openedAt: null }
+    }
+  }
 
-    if (gamePath) {
-      const data2Path = findData2File(gamePath)
-      console.log('[Genshin Parser] data_2路径:', data2Path)
-
-      if (data2Path) {
-        const tmpPath = copyLockedFile(data2Path)
-        if (tmpPath) {
-          try {
-            const cacheContent = fs.readFileSync(tmpPath, 'utf-8')
-            const url = extractUrlFromCache(cacheContent)
-            try { fs.unlinkSync(tmpPath) } catch (e) {}
-            if (url) {
-              console.log('[Genshin Parser] 从data_2成功提取authkey')
-              return parseAuthUrl(url)
-            }
-          } catch (e) {
-            console.error('[Genshin Parser] 读取data_2失败:', e.message)
-            try { fs.unlinkSync(tmpPath) } catch (e2) {}
-          }
-        }
+  // 3) 上一次会话的日志存档
+  if (prevPath) {
+    const prevContent = readFile(prevPath)
+    const prevHit = prevContent ? extractGachaUrlWithTime(prevContent) : null
+    if (prevHit) {
+      const parsed = parseAuthUrl(prevHit.url)
+      if (!parsed.error) {
+        console.log('[Genshin Parser] 从上一次会话日志提取到URL')
+        return { ...parsed, source: 'prev-log', session: false, logPath: prevPath, openedAt: prevHit.openedAt }
       }
-    }
-
-    console.log('[Genshin Parser] data_2方法失败，尝试从日志提取', currentLogPath)
-    const url = extractGachaUrlFromLog(logContent)
-    if (url) {
-      console.log('[Genshin Parser] 从日志提取到URL')
-      return parseAuthUrl(url)
     }
   }
 
   return { error: '未找到authkey，请先在游戏内打开抽卡历史页面' }
 }
 
-module.exports = { parseLog, findLogPath, extractGachaUrlFromLog }
+module.exports = {
+  parseLog,
+  findLogPath,
+  getSessionLogPath,
+  getPrevLogPath,
+  extractGachaUrlFromLog,
+  extractGachaUrlWithTime,
+}

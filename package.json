@@ -8,7 +8,8 @@
         "dev": "concurrently -k \"vite\" \"wait-on http://localhost:5173 && cross-env NODE_ENV=development ELECTRON_CACHE=.cache electron .\"",
         "build": "vite build",
         "build:win": "vite build && electron-builder --win",
-        "start": "cross-env ELECTRON_CACHE=.cache electron ."
+        "start": "cross-env ELECTRON_CACHE=.cache electron .",
+        "test": "node tests/detect-game.test.js"
     },
     "dependencies": {
         "echarts": "^5.5.1",

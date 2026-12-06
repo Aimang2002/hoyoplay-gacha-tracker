@@ -2,7 +2,8 @@ const { contextBridge, ipcRenderer } = require('electron')
 
 contextBridge.exposeInMainWorld('electronAPI', {
   parseLog: (game) => ipcRenderer.invoke('parse-log', game),
-  syncData: (game) => ipcRenderer.invoke('sync-data', game),
+  detectActiveGame: () => ipcRenderer.invoke('detect-active-game'),
+  syncData: (game, options) => ipcRenderer.invoke('sync-data', game, options || {}),
   syncIcons: (game) => ipcRenderer.invoke('sync-icons', game),
   getAccounts: (game) => ipcRenderer.invoke('get-accounts', game),
   getGachaStats: (uid, gachaType, minRank, game) => ipcRenderer.invoke('get-gacha-stats', uid, gachaType, minRank, game),

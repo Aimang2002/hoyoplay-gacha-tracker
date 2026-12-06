@@ -25,6 +25,18 @@ export default function App() {
 
   const [switchingUid, setSwitchingUid] = useState(null)
 
+  // 自动切换游戏时的轻提示
+  const [notice, setNotice] = useState(null)
+  const noticeTimer = useRef(null)
+  const showNotice = useCallback((text) => {
+    setNotice(text)
+    if (noticeTimer.current) clearTimeout(noticeTimer.current)
+    noticeTimer.current = setTimeout(() => setNotice(null), 6000)
+  }, [])
+  useEffect(() => () => {
+    if (noticeTimer.current) clearTimeout(noticeTimer.current)
+  }, [])
+
   // 网络时间偏移（主进程校时），失败为 0 退化为本地时间；用于卡池相位判定
   const [serverTimeOffset, setServerTimeOffset] = useState(0)
   useEffect(() => {
@@ -56,22 +68,23 @@ export default function App() {
     }
   }, [currentGame, GACHA_POOLS, RANK_FILTERS])
 
-  const loadAccounts = useCallback(async () => {
-    const accs = await window.electronAPI.getAccounts(currentGame)
+  const loadAccounts = useCallback(async (game = currentGame) => {
+    const accs = await window.electronAPI.getAccounts(game)
     setAccounts(accs)
     return accs
   }, [currentGame])
 
-  const loadIconMap = useCallback(async () => {
-    const map = await window.electronAPI.getIconMap(currentGame)
+  const loadIconMap = useCallback(async (game = currentGame) => {
+    const map = await window.electronAPI.getIconMap(game)
     setIconMap(map)
   }, [currentGame])
 
-  const loadStats = useCallback(async (overrideUid) => {
+  const loadStats = useCallback(async (overrideUid, game = currentGame, overrideRankFilter) => {
     const uid = overrideUid || currentUid
+    const minRank = overrideRankFilter || rankFilter
     if (!uid) return
     // 卡池清单由数据驱动：只加载该账号有记录的卡池
-    const poolCounts = await window.electronAPI.getPoolCounts(uid, currentGame)
+    const poolCounts = await window.electronAPI.getPoolCounts(uid, game)
     setPoolCountsList(poolCounts)
 
     const newStats = {}
@@ -80,13 +93,13 @@ export default function App() {
 
     for (const pc of poolCounts) {
       const type = pc.gacha_type
-      const stats = await window.electronAPI.getGachaStats(uid, type, 3, currentGame)
+      const stats = await window.electronAPI.getGachaStats(uid, type, 3, game)
       newStats[type] = stats
 
-      const timeline = await window.electronAPI.getTimeline(uid, type, rankFilter, currentGame)
+      const timeline = await window.electronAPI.getTimeline(uid, type, minRank, game)
       newTimeline[type] = timeline
 
-      const counts = await window.electronAPI.getGachaCount(uid, type, currentGame)
+      const counts = await window.electronAPI.getGachaCount(uid, type, game)
       newCounts[type] = counts
     }
 
@@ -95,54 +108,81 @@ export default function App() {
     setCountData(newCounts)
   }, [currentUid, rankFilter, currentGame])
 
-  const loadPity = useCallback(async (overrideUid) => {
+  const loadPity = useCallback(async (overrideUid, game = currentGame) => {
     const uid = overrideUid || currentUid
     if (!uid) return
     // 保底计数始终基于最高稀有度，不随筛选条件变化
-    const topRank = currentGame === 'genshin' ? 5 : 4
+    const topRank = game === 'genshin' ? 5 : 4
     const newPity = {}
-    for (const pool of GACHA_POOLS) {
-      const pity = await window.electronAPI.getCurrentPity(uid, pool.type, topRank, currentGame)
+    for (const pool of GAME_CONFIG[game].pools) {
+      const pity = await window.electronAPI.getCurrentPity(uid, pool.type, topRank, game)
       newPity[pool.type] = pity
     }
     setPityData(newPity)
-  }, [currentUid, currentGame, GACHA_POOLS])
+  }, [currentUid, currentGame])
 
-  const loadRankPity = useCallback(async (overrideUid, overrideRankFilter) => {
+  const loadRankPity = useCallback(async (overrideUid, overrideRankFilter, game = currentGame) => {
     const uid = overrideUid || currentUid
     const minRank = overrideRankFilter || rankFilter
     if (!uid || !minRank) return
     const newPity = {}
-    for (const pool of GACHA_POOLS) {
-      const pity = await window.electronAPI.getCurrentPity(uid, pool.type, minRank, currentGame)
+    for (const pool of GAME_CONFIG[game].pools) {
+      const pity = await window.electronAPI.getCurrentPity(uid, pool.type, minRank, game)
       newPity[pool.type] = pity
     }
     setRankPityData(newPity)
-  }, [currentUid, rankFilter, currentGame, GACHA_POOLS])
+  }, [currentUid, rankFilter, currentGame])
 
-  const loadLosses = useCallback(async (overrideUid) => {
+  const loadLosses = useCallback(async (overrideUid, game = currentGame) => {
     const uid = overrideUid || currentUid
     if (!uid) return
     const newLoss = {}
-    for (const pool of GACHA_POOLS) {
-      const losses = await window.electronAPI.getConsecutiveLosses(uid, pool.type, currentGame)
+    for (const pool of GAME_CONFIG[game].pools) {
+      const losses = await window.electronAPI.getConsecutiveLosses(uid, pool.type, game)
       newLoss[pool.type] = losses
     }
     setLossData(newLoss)
-  }, [currentUid, currentGame, GACHA_POOLS])
+  }, [currentUid, currentGame])
 
+  // 启动时探测一次：哪个游戏的会话日志仍在写入，就默认展示哪个游戏
   useEffect(() => {
-    loadAccounts().then(accs => {
-      if (accs.length > 0 && !currentUid) {
-        setCurrentUid(accs[0].uid)
-      } else if (accs.length > 0 && accs.find(a => a.uid === currentUid)) {
-        // currentUid still valid
-      } else if (accs.length > 0) {
-        setCurrentUid(accs[0].uid)
+    let cancelled = false
+
+    const bootstrap = async () => {
+      let game = 'zzz'
+      let detection = null
+
+      try {
+        detection = await window.electronAPI.detectActiveGame()
+      } catch (e) {}
+
+      if (!cancelled && detection && detection.game && detection.game !== game) {
+        game = detection.game
+        setCurrentGame(game)
+        setActivePool(GAME_CONFIG[game].pools[0].type)
+        setRankFilter(GAME_CONFIG[game].rankFilters[0].value)
+
+        const info = (detection.candidates || []).find(c => c.game === game)
+        const gameName = GAME_CONFIG[game].name
+        showNotice(info && info.hasAuth
+          ? `检测到正在运行《${gameName}》，已自动切换`
+          : `检测到正在运行《${gameName}》，请在游戏内打开抽卡历史页面后再同步`)
       }
-    })
-    loadIconMap()
-  }, [])
+
+      if (cancelled) return
+
+      const accs = await window.electronAPI.getAccounts(game)
+      if (cancelled) return
+      setAccounts(accs)
+      if (accs.length > 0) setCurrentUid(accs[0].uid)
+
+      const map = await window.electronAPI.getIconMap(game)
+      if (!cancelled) setIconMap(map)
+    }
+
+    bootstrap()
+    return () => { cancelled = true }
+  }, [showNotice])
 
   useEffect(() => {
     if (currentUid && !switchingUid) loadStats()
@@ -174,13 +214,24 @@ export default function App() {
   const handleSync = async () => {
     setSyncing(true)
     setSyncProgress(null)
-    const result = await window.electronAPI.syncData(currentGame)
+    // autoGame：交给主进程判断当前在玩哪款游戏，必要时自动切换后同步
+    const result = await window.electronAPI.syncData(currentGame, { autoGame: true })
     setSyncing(false)
     setSyncProgress(null)
 
-    if (result.error) {
-      alert('同步失败: ' + result.error)
+    const targetGame = (result && result.game) || currentGame
+    const targetName = GAME_CONFIG[targetGame].name
+
+    if (!result || result.error) {
+      // 失败时也切到实际检测到的游戏，避免错误信息指向用户并未在玩的那一款
+      if (targetGame !== currentGame) await handleGameSwitch(targetGame, { force: true })
+      alert(`同步失败: ${result ? result.error : '未知错误'}`)
       return
+    }
+
+    if (targetGame !== currentGame) {
+      await handleGameSwitch(targetGame, { force: true })
+      showNotice(`检测到正在运行《${targetName}》，已自动切换到该游戏并完成同步`)
     }
 
     const syncUid = result.uid
@@ -189,12 +240,17 @@ export default function App() {
       setCurrentUid(syncUid)
     }
 
-    await loadAccounts()
-    await loadIconMap()
-    await loadStats(syncUid || currentUid)
-    await loadPity(syncUid || currentUid)
-    await loadRankPity(syncUid || currentUid)
-    await loadLosses(syncUid || currentUid)
+    // 切过游戏时，筛选档位要按目标游戏的配置取，不能沿用上一款游戏的
+    const rankForLoad = targetGame === currentGame
+      ? rankFilter
+      : GAME_CONFIG[targetGame].rankFilters[0].value
+
+    await loadAccounts(targetGame)
+    await loadIconMap(targetGame)
+    await loadStats(syncUid || currentUid, targetGame, rankForLoad)
+    await loadPity(syncUid || currentUid, targetGame)
+    await loadRankPity(syncUid || currentUid, rankForLoad, targetGame)
+    await loadLosses(syncUid || currentUid, targetGame)
     setSwitchingUid(null)
   }
 
@@ -218,8 +274,11 @@ export default function App() {
 
   const [timelineReady, setTimelineReady] = useState(true)
 
-  const handleGameSwitch = async (newGame) => {
-    if (newGame === currentGame || slidePhase !== 'idle') return
+  // force：同步后自动切换时使用。此时必须完成切换，不能被动画状态拦下
+  const handleGameSwitch = async (newGame, options = {}) => {
+    const force = !!options.force
+    if (newGame === currentGame) return
+    if (!force && slidePhase !== 'idle') return
     const direction = newGame === 'genshin' ? 'left' : 'right'
 
     setTimelineFade('hidden')
@@ -416,6 +475,13 @@ export default function App() {
         </div>
       )}
       <TitleBar />
+
+      {notice && (
+        <div className="auto-switch-toast">
+          <span className="auto-switch-dot" />
+          {notice}
+        </div>
+      )}
 
       <div className="toolbar">
         <div className="toolbar-left">
