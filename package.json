@@ -12,7 +12,7 @@
         "test": "node tests/utils.test.js && node tests/db.test.js && node tests/api.test.js && node tests/detect-game.test.js"
     },
     "dependencies": {
-        "echarts": "^5.5.1",
+        "echarts": "^6.1.0",
         "echarts-for-react": "^3.0.2",
         "html2canvas": "^1.4.1",
         "react": "^18.3.1",
