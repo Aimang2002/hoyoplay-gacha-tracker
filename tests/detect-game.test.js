@@ -9,6 +9,13 @@ const { execFileSync } = require('child_process')
 const KEY = 'A'.repeat(240)
 const DETECTORS = path.join(__dirname, '..', 'electron', 'detectors.js')
 
+// 把 Date 格式化成原神日志里的时间戳格式（本地时间，毫秒精度）
+function logStamp(date) {
+  const pad = (n, w = 2) => String(n).padStart(w, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} `
+    + `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(), 3)}`
+}
+
 function writeLogs(root, o) {
   const localLow = path.join(root, 'AppData', 'LocalLow')
   const zzzDir = path.join(localLow, 'miHoYo', '绝区零')
@@ -21,11 +28,14 @@ function writeLogs(root, o) {
   fs.writeFileSync(zzzLog, o.zzzHasAuth === false ? 'nothing\n' : `log\n${zzzUrl}\n`)
   fs.utimesSync(zzzLog, o.zzzMtime, o.zzzMtime)
 
+  // 日志行里的时间必须跟着 mtime 走：写死的时间戳在别的时区/日期下会变成未来时间，
+  // 从而让"新鲜度"判定失去意义（CI 上就因此失败过）
+  const gsStamp = logStamp(o.gsMtime)
   const gsUrl = `https://webstatic.mihoyo.com/hk4e/event/e20190909gacha-df01aea2/index.html?win_mode=fullscreen&authkey_ver=1&sign_type=2&auth_appid=webview_gacha&authkey=${KEY}&game_biz=hk4e_cn&region=cn_gf01`
   const gsLog = path.join(gsDir, 'output_log.txt')
   fs.writeFileSync(gsLog, o.gsHasAuth === false
-    ? '[2026-12-07 01:00:00.000] noise\n'
-    : `[2026-12-07 01:00:00.100] noise\n[2026-12-07 01:00:01.168] web: 2 url: ${gsUrl}\n`)
+    ? `[${gsStamp}] noise\n`
+    : `[${gsStamp}] noise\n[${gsStamp}] web: 2 url: ${gsUrl}\n`)
   fs.utimesSync(gsLog, o.gsMtime, o.gsMtime)
 }
 
@@ -79,6 +89,14 @@ const CASES = [
     log: { zzzMtime: min(120), gsMtime: min(60), zzzHasAuth: false },
     requested: 'zzz',
     expect: { detected: null, switched: true },
+  },
+  {
+    // 时钟回拨或换时区时，日志里的时间戳可能比"现在"还新。
+    // 必须按"刚活动过"处理，且不能因此让另一款游戏永远判不活跃。
+    name: '日志时间戳位于未来（时钟回拨）也不会失衡',
+    log: { zzzMtime: new Date(Date.now() + 30 * 60 * 1000), gsMtime: min(120) },
+    requested: 'zzz',
+    expect: { detected: 'zzz', switched: false },
   },
 ]
 

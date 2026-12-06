@@ -36,7 +36,9 @@ function inspectGames() {
     // 活动时间 = 会话日志最后写入时间 与 抽卡页打开时间 的较晚者。
     // 原神日志行自带精确时间戳，可补偿日志缓冲导致的 mtime 滞后。
     const openedAt = (!auth.error && auth.openedAt) || 0
-    const activityMs = Math.max(sessionMtimeMs, openedAt)
+    // 日志时间戳可能比当前时间还新（系统时钟回拨、或换过时区），
+    // 不设上限会让这款游戏在很长一段时间里被判定为"正在活动"
+    const activityMs = Math.min(Math.max(sessionMtimeMs, openedAt), now)
 
     return {
       game,
@@ -51,7 +53,7 @@ function inspectGames() {
       // 凭证来自「本次会话」日志：说明是在当前这一轮游戏里打开过抽卡页面
       sessionAuth: !auth.error && auth.session === true,
       source: auth.source || null,
-      openedAt: openedAt || null,
+      openedAt: openedAt > 0 ? Math.min(openedAt, now) : null,
       auth,
     }
   })
