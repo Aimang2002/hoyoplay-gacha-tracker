@@ -62,10 +62,26 @@ jobs:
           if (-not (Test-Path $sevenZip)) { $sevenZip = '7z' }
           $archive = '${{ steps.meta.outputs.archive }}'
           if (Test-Path $archive) { Remove-Item $archive -Force }
-          & $sevenZip a -t7z -mx=9 -mmt=on $archive 'release/win-unpacked/*'
+          # Absolute wildcard is required; a relative one keeps the
+          # release/win-unpacked prefix inside the archive.
+          $root = (Resolve-Path 'release/win-unpacked').Path
+          & $sevenZip a -t7z -mx=9 -mmt=on $archive "$root\*"
           if ($LASTEXITCODE -ne 0) { throw "7z failed with exit code $LASTEXITCODE" }
           if (-not (Test-Path $archive)) { throw "archive was not created: $archive" }
           Write-Host ("archive size: " + (Get-Item $archive).Length)
+
+      - name: Verify archive layout
+        shell: pwsh
+        run: |
+          $sevenZip = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+          if (-not (Test-Path $sevenZip)) { $sevenZip = '7z' }
+          $listing = & $sevenZip l '${{ steps.meta.outputs.archive }}'
+          if ($LASTEXITCODE -ne 0) { throw 'failed to list archive' }
+          $nested = $listing | Select-String -SimpleMatch 'release\win-unpacked\'
+          if ($nested) { throw 'archive contains an unexpected release/win-unpacked prefix' }
+          $exe = $listing | Select-String -SimpleMatch 'HoyoPlay Gacha Tracker.exe'
+          if (-not $exe) { throw 'archive is missing HoyoPlay Gacha Tracker.exe' }
+          Write-Host 'archive layout ok: executable at archive root'
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
