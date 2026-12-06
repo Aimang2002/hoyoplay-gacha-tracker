@@ -4,20 +4,25 @@ updates:
     directory: /
     schedule:
       interval: monthly
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 3
     commit-message:
       prefix: chore
       include: scope
     groups:
-      # 运行时不相关的工具链一起升，避免一次开一堆 PR
+      # 把开发依赖的补丁/小版本合成一个 PR，避免一次开一堆
       dev-tooling:
         dependency-type: development
         update-types:
           - minor
           - patch
+      runtime-patch:
+        dependency-type: production
+        update-types:
+          - patch
     ignore:
-      # Electron 主版本升级需要重新验证打包、原生模块与签名，手动处理
-      - dependency-name: electron
+      # 主版本升级一律手动处理：本项目没有界面自动化测试，
+      # react / vite / echarts / electron 之类的大版本必须人工验证后再升。
+      - dependency-name: '*'
         update-types:
           - version-update:semver-major
 
@@ -25,5 +30,11 @@ updates:
     directory: /
     schedule:
       interval: monthly
+    open-pull-requests-limit: 2
     commit-message:
       prefix: ci
+    ignore:
+      # Action 的大版本常伴随行为变更（输入名、权限模型），同样手动升级
+      - dependency-name: '*'
+        update-types:
+          - version-update:semver-major
