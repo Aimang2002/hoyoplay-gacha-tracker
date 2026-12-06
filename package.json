@@ -1,6 +1,6 @@
 {
     "name": "hoyoplay-gacha-tracker",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "description": "米游抽卡统计工具",
     "license": "MIT",
     "main": "electron/main.js",
