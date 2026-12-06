@@ -6,12 +6,17 @@ const { GAMES } = require('../config')
 
 const CACHE_URL_PATTERN = /https.+?auth_appid=webview_gacha.+?authkey=.+?game_biz=hk4e_\w+/g
 
+// 抽卡页面地址会随版本升级（e20190909gacha-v3、e20210201wish/v2 等），
+// 因此除已知地址外，还按「hk4e 内嵌页 + authkey」特征兜底识别任意新地址。
+const GENERIC_URL_PATTERN = /https:\/\/[^\s"'<>]+/g
+
 const GACHA_URL_PATTERNS = [
   /https:\/\/webstatic\.mihoyo\.com\/hk4e\/event\/e20190909gacha-v3\/index\.html\?[^#\s]+/g,
   /https:\/\/webstatic\.mihoyo\.com\/hk4e\/event\/e20210201wish\/v2\/index\.html\?[^#\s]+/g,
   /https:\/\/webstatic\.hoyoverse\.com\/hk4e\/event\/e20190909gacha-v3\/index\.html\?[^#\s]+/g,
   /https:\/\/webstatic-sea\.mihoyo\.com\/hk4e\/event\/e20190909gacha-v3\/index\.html\?[^#\s]+/g,
   /https:\/\/hk4e-api-os\.mihoyo\.com\/hk4e\/event\/e20190909gacha-v3\/index\.html\?[^#\s]+/g,
+  /https:\/\/[^\s"'<>]+\/hk4e\/event\/[^\s"'<>]*gacha[^\s"'<>]*\/index\.html\?[^\s"'<>]+/g,
 ]
 
 function findLogPath() {
@@ -121,6 +126,27 @@ function parseAuthUrl(urlStr) {
   }
 }
 
+function extractGachaUrlFromLog(logContent) {
+  for (const pattern of GACHA_URL_PATTERNS) {
+    const matches = [...logContent.matchAll(pattern)]
+    if (matches.length > 0) return matches[matches.length - 1][0]
+  }
+
+  // 兜底：按 authkey + webview_gacha 特征识别任意 hk4e 抽卡页面地址
+  const matches = [...logContent.matchAll(GENERIC_URL_PATTERN)]
+  for (let i = matches.length - 1; i >= 0; i--) {
+    const rawUrl = matches[i][0].replace(/[),;\]}'"]+$/, '')
+    if (!rawUrl.includes('authkey=') || !rawUrl.includes('auth_appid=webview_gacha')) continue
+    try {
+      const parsed = new URL(rawUrl)
+      if (!/\/hk4e\/event\//.test(parsed.pathname)) continue
+      return rawUrl
+    } catch (e) {}
+  }
+
+  return null
+}
+
 function parseLog() {
   const logPath = findLogPath()
   console.log('[Genshin Parser] 日志路径:', logPath)
@@ -129,49 +155,54 @@ function parseLog() {
     return { error: '未找到output_log.txt，请确认游戏已运行过' }
   }
 
-  let logContent = ''
-  try {
-    logContent = fs.readFileSync(logPath, 'utf-8')
-  } catch (e) {
-    return { error: '无法读取output_log.txt' }
-  }
+  // 游戏每次启动会重写 output_log.txt，上一轮会话的记录保留在 output_log.txt.last
+  const logPaths = [logPath]
+  const prevLogPath = path.join(path.dirname(logPath), 'output_log.txt.last')
+  if (prevLogPath !== logPath && fs.existsSync(prevLogPath)) logPaths.push(prevLogPath)
 
-  const gamePath = extractGamePath(logContent)
-  console.log('[Genshin Parser] 游戏路径:', gamePath)
+  for (const currentLogPath of logPaths) {
+    let logContent = ''
+    try {
+      logContent = fs.readFileSync(currentLogPath, 'utf-8')
+    } catch (e) {
+      continue
+    }
 
-  if (gamePath) {
-    const data2Path = findData2File(gamePath)
-    console.log('[Genshin Parser] data_2路径:', data2Path)
+    const gamePath = extractGamePath(logContent)
+    console.log('[Genshin Parser] 游戏路径:', gamePath)
 
-    if (data2Path) {
-      const tmpPath = copyLockedFile(data2Path)
-      if (tmpPath) {
-        try {
-          const cacheContent = fs.readFileSync(tmpPath, 'utf-8')
-          const url = extractUrlFromCache(cacheContent)
-          try { fs.unlinkSync(tmpPath) } catch (e) {}
-          if (url) {
-            console.log('[Genshin Parser] 从data_2成功提取authkey')
-            return parseAuthUrl(url)
+    if (gamePath) {
+      const data2Path = findData2File(gamePath)
+      console.log('[Genshin Parser] data_2路径:', data2Path)
+
+      if (data2Path) {
+        const tmpPath = copyLockedFile(data2Path)
+        if (tmpPath) {
+          try {
+            const cacheContent = fs.readFileSync(tmpPath, 'utf-8')
+            const url = extractUrlFromCache(cacheContent)
+            try { fs.unlinkSync(tmpPath) } catch (e) {}
+            if (url) {
+              console.log('[Genshin Parser] 从data_2成功提取authkey')
+              return parseAuthUrl(url)
+            }
+          } catch (e) {
+            console.error('[Genshin Parser] 读取data_2失败:', e.message)
+            try { fs.unlinkSync(tmpPath) } catch (e2) {}
           }
-        } catch (e) {
-          console.error('[Genshin Parser] 读取data_2失败:', e.message)
-          try { fs.unlinkSync(tmpPath) } catch (e2) {}
         }
       }
     }
-  }
 
-  console.log('[Genshin Parser] data_2方法失败，尝试从output_log.txt提取')
-  for (const pattern of GACHA_URL_PATTERNS) {
-    const matches = [...logContent.matchAll(pattern)]
-    if (matches.length > 0) {
-      console.log('[Genshin Parser] 从output_log.txt提取到URL')
-      return parseAuthUrl(matches[matches.length - 1][0])
+    console.log('[Genshin Parser] data_2方法失败，尝试从日志提取', currentLogPath)
+    const url = extractGachaUrlFromLog(logContent)
+    if (url) {
+      console.log('[Genshin Parser] 从日志提取到URL')
+      return parseAuthUrl(url)
     }
   }
 
   return { error: '未找到authkey，请先在游戏内打开抽卡历史页面' }
 }
 
-module.exports = { parseLog, findLogPath }
+module.exports = { parseLog, findLogPath, extractGachaUrlFromLog }
