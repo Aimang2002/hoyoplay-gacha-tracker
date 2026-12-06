@@ -8,7 +8,7 @@ if (app.isPackaged) {
 const { initDB, closeDB, getAccounts, upsertAccount, upsertIcons, insertGachaRecords, getExistingIds, getGachaStats, getTimeline, getIconMap, updateSyncTime, getGachaCountByType, getGachaCountByRank, getPoolCounts, getCurrentPity, getAllOrderedIds, getConsecutiveLosses } = require('./db')
 const { getParser } = require('./parsers')
 const { detectActiveGame, resolveSyncTarget } = require('./detectors')
-const { fetchAllGachaRecords, fetchWikiIcons, fetchUidFromApi, fetchServerTimeOffset } = require('./api')
+const { fetchAllGachaRecords, fetchWikiIcons, fetchUidFromApi, fetchServerTimeOffset, fetchIconDataUrls } = require('./api')
 const { GAMES } = require('./config')
 
 let mainWindow
@@ -70,6 +70,20 @@ function createWindow() {
     mainWindow.loadFile(path.join(__dirname, '../dist/index.html'))
   }
   mainWindow.webContents.on('did-finish-load', updateZoom)
+
+  // 本应用不需要打开新窗口，也不该离开本地页面：把导航限制住，
+  // 避免图标链接、错误页等意外把渲染进程带走
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    const allowed = app.isPackaged
+      ? url.startsWith('file://')
+      : url.startsWith('http://localhost:5173')
+    if (!allowed) event.preventDefault()
+  })
+
+  mainWindow.on('closed', () => {
+    mainWindow = null
+  })
 }
 
 app.whenReady().then(async () => {
@@ -309,6 +323,11 @@ ipcMain.handle('get-icon-map', async (event, game = 'zzz') => {
   return getIconMap(game)
 })
 
+// 分享导出用：把图标转成 data URL，绕开图标 CDN 的跨域限制
+ipcMain.handle('get-icon-data-urls', async (event, urls) => {
+  return fetchIconDataUrls(urls)
+})
+
 ipcMain.handle('get-gacha-count', async (event, uid, gachaType, game = 'zzz') => {
   game = normalizeGame(game)
   const total = getGachaCountByType(uid, gachaType, game)
@@ -344,12 +363,18 @@ ipcMain.handle('get-consecutive-losses', async (event, uid, gachaType, game = 'z
 
 ipcMain.handle('get-server-time', () => ({ offset: serverTimeOffset }))
 
-ipcMain.handle('window-minimize', () => mainWindow.minimize())
-ipcMain.handle('window-maximize', () => {
-  if (mainWindow.isMaximized()) {
-    mainWindow.unmaximize()
+// 窗口句柄可能已被销毁（关闭过程中再次触发点击），统一判空
+function withWindow(action) {
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  action(mainWindow)
+}
+
+ipcMain.handle('window-minimize', () => withWindow(w => w.minimize()))
+ipcMain.handle('window-maximize', () => withWindow(w => {
+  if (w.isMaximized()) {
+    w.unmaximize()
   } else {
-    mainWindow.maximize()
+    w.maximize()
   }
-})
-ipcMain.handle('window-close', () => mainWindow.close())
+}))
+ipcMain.handle('window-close', () => withWindow(w => w.close()))

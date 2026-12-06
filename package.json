@@ -9,7 +9,7 @@
         "build": "vite build",
         "build:win": "vite build && electron-builder --win",
         "start": "cross-env ELECTRON_CACHE=.cache electron .",
-        "test": "node tests/detect-game.test.js"
+        "test": "node tests/utils.test.js && node tests/db.test.js && node tests/api.test.js && node tests/detect-game.test.js"
     },
     "dependencies": {
         "echarts": "^5.5.1",

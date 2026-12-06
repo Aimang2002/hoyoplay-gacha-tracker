@@ -1,4 +1,4 @@
-import React, { useRef, useCallback } from 'react'
+import React, { useRef, useCallback, useState } from 'react'
 import html2canvas from 'html2canvas'
 import { formatTime, formatDate, getPityColor, groupByDate, getCaptureRadianceProb } from '../utils'
 
@@ -8,21 +8,68 @@ const DEFAULT_RANK_CONFIG = {
   2: { label: 'B', fullLabel: 'B级', color: '#94a3b8' },
 }
 
+const EXPORT_WIDTH = 1080
+const EXPORT_MIN_HEIGHT = 1920
+// Chromium 的画布在高度上有限制（16384px），超过就会静默失败只得到空白图。
+// 因此导出只取最近的一批记录，并在此基础上按高度自适应缩放。
+const MAX_EXPORT_ITEMS = 100
+const MAX_EXPORT_HEIGHT = 12000
+
 export default function ShareExport({ data, iconMap, pityCount, poolName, uid, rankFilter, gameTitle = '绝区零 · 抽卡统计', rankColors, pityMax = 90, consecutiveLosses = 0, currentGame = 'zzz', showRadiance = false }) {
   const exportRef = useRef(null)
+  const [exporting, setExporting] = useState(false)
+  // 图标 CDN 没有 CORS 头，必须用主进程转好的 data URL，否则导出图里没有图标
+  const [iconDataUrls, setIconDataUrls] = useState({})
   const config = rankColors || DEFAULT_RANK_CONFIG
 
+  const itemsToShow = groupByDate(data || [])
+  const exportItems = itemsToShow.slice(0, MAX_EXPORT_ITEMS)
+  const omittedCount = itemsToShow.length - exportItems.length
+
+  const resolveIcon = (item) => iconDataUrls[iconMap[item.item_name] || item.icon] || null
+
   const handleExport = useCallback(async () => {
-    if (!exportRef.current) return
+    if (!exportRef.current || exporting) return
+    setExporting(true)
 
     try {
+      // 先把这轮要用的图标转成 data URL，再渲染一次由它驱动的离屏节点
+      const urls = [...new Set(exportItems
+        .map(item => iconMap[item.item_name] || item.icon)
+        .filter(Boolean))]
+      let map = iconDataUrls
+
+      if (urls.length > 0) {
+        const fetched = await window.electronAPI.getIconDataUrls(urls)
+        map = { ...iconDataUrls, ...fetched }
+        setIconDataUrls(map)
+
+        // 等 React 把新的 src 提交到 DOM，再等图片真正解码完成
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
+        const imgs = [...exportRef.current.querySelectorAll('img')]
+        await Promise.all(imgs.map(img => (img.complete
+          ? Promise.resolve()
+          : new Promise(r => {
+            img.onload = r
+            img.onerror = r
+          }))))
+      }
+
+      // 记录多时按高度自适应缩放，保证不超出画布上限
+      const nodeHeight = exportRef.current.scrollHeight
+      const scale = nodeHeight > MAX_EXPORT_HEIGHT
+        ? Math.max(0.35, MAX_EXPORT_HEIGHT / nodeHeight)
+        : 1
+
+      // 不传 height：让 html2canvas 按元素实际高度截图，记录多时不会被截断
       const canvas = await html2canvas(exportRef.current, {
-        width: 1080,
-        height: 1920,
-        scale: 1,
+        width: EXPORT_WIDTH,
+        scale,
         useCORS: true,
         allowTaint: false,
         backgroundColor: '#f8fafc',
+        scrollX: 0,
+        scrollY: 0,
       })
 
       const gamePrefix = gameTitle.includes('原神') ? 'Genshin' : 'ZZZ'
@@ -32,34 +79,36 @@ export default function ShareExport({ data, iconMap, pityCount, poolName, uid, r
       link.click()
     } catch (e) {
       console.error('导出失败:', e)
+      alert(`导出失败: ${e.message}`)
+    } finally {
+      setExporting(false)
     }
-  }, [poolName, gameTitle])
+  }, [poolName, gameTitle, itemsToShow, iconMap, iconDataUrls, exporting])
 
   const pityColor = getPityColor(pityCount || 0, pityMax)
-  const itemsToShow = groupByDate(data || [])
   const isGenshinSmallPity = currentGame === 'genshin' && showRadiance && consecutiveLosses > 0
   const captureRadianceProb = isGenshinSmallPity ? getCaptureRadianceProb(consecutiveLosses) : 0
 
   return (
     <>
-      <button className="share-btn" onClick={handleExport} title="导出分享图片">
+      <button className="share-btn" onClick={handleExport} disabled={exporting} title="导出分享图片">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
           <path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8" />
           <polyline points="16 6 12 2 8 6" />
           <line x1="12" y1="2" x2="12" y2="15" />
         </svg>
-        分享
+        {exporting ? '导出中...' : '分享'}
       </button>
 
       <div ref={exportRef} style={{
         position: 'absolute',
         left: '-9999px',
         top: 0,
-        width: 1080,
-        height: 1920,
+        width: EXPORT_WIDTH,
+        minHeight: EXPORT_MIN_HEIGHT,
         background: '#f8fafc',
         padding: '60px 48px',
-        overflow: 'hidden',
+        boxSizing: 'border-box',
         fontFamily: '-apple-system, "SF Pro Display", "Segoe UI", "Microsoft YaHei", sans-serif',
       }}>
         <div style={{
@@ -146,8 +195,8 @@ export default function ShareExport({ data, iconMap, pityCount, poolName, uid, r
         )}
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
-          {itemsToShow.map((item, index) => {
-            const iconUrl = iconMap[item.item_name] || item.icon
+          {exportItems.map((item, index) => {
+            const iconUrl = resolveIcon(item)
             const rankConfig = config[item.rank_type] || { label: '?', fullLabel: '?', color: '#94a3b8' }
             const rankColor = rankConfig.color
             const rankLabel = rankConfig.label
@@ -197,7 +246,7 @@ export default function ShareExport({ data, iconMap, pityCount, poolName, uid, r
                         objectFit: 'cover',
                         flexShrink: 0,
                       }}
-                      crossOrigin="anonymous"
+                      onError={(e) => { e.target.style.visibility = 'hidden' }}
                     />
                   )}
                   <div style={{ flex: 1, minWidth: 0 }}>
@@ -230,6 +279,17 @@ export default function ShareExport({ data, iconMap, pityCount, poolName, uid, r
             )
           })}
         </div>
+
+        {omittedCount > 0 && (
+          <div style={{
+            marginTop: 32,
+            fontSize: 18,
+            color: '#94a3b8',
+            textAlign: 'center',
+          }}>
+            仅展示最近 {exportItems.length} 条，另有 {omittedCount} 条未展示
+          </div>
+        )}
       </div>
     </>
   )

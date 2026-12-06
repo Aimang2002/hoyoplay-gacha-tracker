@@ -1,8 +1,18 @@
 const initSqlJs = require('sql.js')
 const path = require('path')
 const fs = require('fs')
-const { app } = require('electron')
 const { GAMES } = require('./config')
+
+// 打包判断：db.js 也会在纯 Node 环境下被测试直接 require（此时 electron 模块不是真正的 app）
+let electronApp = null
+try {
+  const electron = require('electron')
+  electronApp = electron && electron.app ? electron.app : null
+} catch (e) {}
+
+function isPackagedApp() {
+  return !!(electronApp && electronApp.isPackaged)
+}
 
 let db
 let dbPath
@@ -74,11 +84,27 @@ function inPlaceholders(count) {
   return `(${Array(count).fill('?').join(',')})`
 }
 
+// 落盘必须是原子的：直接覆盖写会在写一半时被强杀（关窗口、断电）留下半截文件，
+// 而整个库每次操作都要重新导出写盘，命中概率并不低。先写临时文件再 rename，
+// 同盘 rename 在 Windows 上也是原子替换。
 function saveDB() {
   if (!db) return
-  const data = db.export()
-  const buffer = Buffer.from(data)
-  fs.writeFileSync(dbPath, buffer)
+  const buffer = Buffer.from(db.export())
+  const tmpPath = `${dbPath}.tmp`
+
+  try {
+    const fd = fs.openSync(tmpPath, 'w')
+    try {
+      fs.writeSync(fd, buffer, 0, buffer.length)
+      fs.fsyncSync(fd)
+    } finally {
+      fs.closeSync(fd)
+    }
+    fs.renameSync(tmpPath, dbPath)
+  } catch (e) {
+    console.error('[DB] 保存数据库失败:', e.message)
+    try { fs.unlinkSync(tmpPath) } catch (e2) {}
+  }
 }
 
 function tableExists(tableName) {
@@ -154,9 +180,9 @@ function migrateOldTables() {
   }
 }
 
-async function initDB() {
-  const projectRoot = app.isPackaged ? path.dirname(process.execPath) : path.join(__dirname, '..')
-  dbPath = path.join(projectRoot, 'data', 'gacha.db')
+async function initDB(options = {}) {
+  const projectRoot = isPackagedApp() ? path.dirname(process.execPath) : path.join(__dirname, '..')
+  dbPath = options.dbPath || path.join(projectRoot, 'data', 'gacha.db')
 
   const dataDir = path.dirname(dbPath)
   if (!fs.existsSync(dataDir)) {
@@ -164,7 +190,7 @@ async function initDB() {
   }
 
   let wasmPath
-  if (app.isPackaged) {
+  if (isPackagedApp()) {
     wasmPath = path.join(process.resourcesPath, 'sql-wasm.wasm')
   } else {
     wasmPath = path.join(__dirname, '..', 'node_modules', 'sql.js', 'dist', 'sql-wasm.wasm')
@@ -176,7 +202,20 @@ async function initDB() {
     db = new SQL.Database()
   } else {
     const fileBuffer = fs.readFileSync(dbPath)
-    db = new SQL.Database(fileBuffer)
+    try {
+      db = new SQL.Database(fileBuffer)
+      assertDatabaseHealthy()
+    } catch (e) {
+      // 库损坏时不能让整个程序起不来：备份原文件后重建空库，至少还能继续用
+      const backupPath = `${dbPath}.corrupt-${Date.now()}`
+      try {
+        fs.renameSync(dbPath, backupPath)
+        console.error('[DB] 数据库损坏，已备份到', backupPath, '并重建空库:', e.message)
+      } catch (renameError) {
+        console.error('[DB] 数据库损坏且备份失败:', renameError.message)
+      }
+      db = new SQL.Database()
+    }
   }
 
   for (const game of GAMES_LIST) {
@@ -192,6 +231,15 @@ async function initDB() {
   }
 
   saveDB()
+}
+
+// 截断或损坏的 SQLite 文件可能仍能打开，但读表时才暴露；提前做一次完整性检查
+function assertDatabaseHealthy() {
+  const result = db.exec('PRAGMA integrity_check')
+  const value = result.length > 0 && result[0].values.length > 0 ? result[0].values[0][0] : 'ok'
+  if (String(value).toLowerCase() !== 'ok') {
+    throw new Error(`integrity_check 未通过: ${value}`)
+  }
 }
 
 function closeDB() {
@@ -221,10 +269,17 @@ function getAccounts(game = 'zzz') {
   return queryAll(`SELECT uid, region, game_biz, last_sync_time FROM ${tbl(game, 'accounts')}`, [])
 }
 
+// 用 UPSERT 而非 INSERT OR REPLACE：后者会删行重建，
+// 把 last_sync_time 和 created_at 一起丢掉（同步中途失败就再也恢复不回来）。
 function upsertAccount(uid, authkey, region, gameBiz, game = 'zzz') {
-  db.run(`INSERT OR REPLACE INTO ${tbl(game, 'accounts')} (uid, authkey, region, game_biz, created_at)
-    VALUES (?, ?, ?, ?, COALESCE((SELECT created_at FROM ${tbl(game, 'accounts')} WHERE uid = ?), CURRENT_TIMESTAMP))`,
-    [uid, authkey, region, gameBiz, uid])
+  const table = tbl(game, 'accounts')
+  db.run(`INSERT INTO ${table} (uid, authkey, region, game_biz, last_sync_time, created_at)
+    VALUES (?, ?, ?, ?, NULL, CURRENT_TIMESTAMP)
+    ON CONFLICT(uid) DO UPDATE SET
+      authkey = excluded.authkey,
+      region = excluded.region,
+      game_biz = excluded.game_biz`,
+    [uid, authkey, region, gameBiz])
   saveDB()
 }
 

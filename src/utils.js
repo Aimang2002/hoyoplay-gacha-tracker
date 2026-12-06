@@ -1,20 +1,41 @@
 const RANK_COLORS = { 4: '#f59e0b', 3: '#8b5cf6' }
 const RANK_LABELS = { 4: 'S', 3: 'A' }
 
+// 抽卡记录里的时间是服务器时间（UTC+8，格式 'YYYY-MM-DD HH:mm:ss'）。
+// 展示时必须直接取字符串里的年月日时分：若用 new Date(str) 再取 getHours()，
+// 非 UTC+8 时区的用户看到的时刻会偏移；用 getUTCHours() 则会直接少 8 小时。
+const SERVER_TIME_PATTERN = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/
+
+function parseServerTimeParts(str) {
+  if (!str) return null
+  const m = SERVER_TIME_PATTERN.exec(String(str))
+  if (!m) return null
+  return {
+    year: Number(m[1]),
+    month: Number(m[2]),
+    day: Number(m[3]),
+    hour: m[4],
+    minute: m[5],
+  }
+}
+
+// 服务器时间字符串('YYYY-MM-DD HH:mm:ss'，UTC+8) → 时间戳
+function parseServerTime(str) {
+  if (!str) return NaN
+  return Date.parse(String(str).replace(' ', 'T') + '+08:00')
+}
+
 function formatTime(dateStr) {
-  const d = new Date(dateStr)
-  const h = String(d.getHours()).padStart(2, '0')
-  const m = String(d.getMinutes()).padStart(2, '0')
-  return `${h}:${m}`
+  const parts = parseServerTimeParts(dateStr)
+  return parts ? `${parts.hour}:${parts.minute}` : ''
 }
 
 function formatDate(dateStr) {
-  const d = new Date(dateStr)
-  const month = d.getMonth() + 1
-  const day = d.getDate()
-  const weekDays = ['日', '一', '二', '三', '四', '五', '六']
-  const weekDay = weekDays[d.getDay()]
-  return `${month}月${day}日 周${weekDay}`
+  const parts = parseServerTimeParts(dateStr)
+  if (!parts) return ''
+  // 用 UTC 构造只为取星期几，避免本地时区影响
+  const weekDay = ['日', '一', '二', '三', '四', '五', '六'][new Date(Date.UTC(parts.year, parts.month - 1, parts.day)).getUTCDay()]
+  return `${parts.month}月${parts.day}日 周${weekDay}`
 }
 
 function getDateKey(dateStr) {
@@ -54,12 +75,6 @@ function getCaptureRadianceProb(consecutiveLosses) {
   if (consecutiveLosses === 1) return 4.55
   if (consecutiveLosses === 2) return 45.45
   return 100
-}
-
-// 服务器时间字符串('YYYY-MM-DD HH:mm:ss'，UTC+8) → 时间戳
-function parseServerTime(str) {
-  if (!str) return NaN
-  return Date.parse(String(str).replace(' ', 'T') + '+08:00')
 }
 
 // 原神卡池相位编号：同一编号即同一期卡池（42天一版本，上半场/下半场交替）。

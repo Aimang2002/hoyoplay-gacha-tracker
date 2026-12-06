@@ -7,7 +7,7 @@ const DEFAULT_RANK_CONFIG = {
   2: { label: 'B级', color: '#94a3b8' },
 }
 
-export default function GachaPieChart({ pool, stats, counts, isActive, onClick, rankColors }) {
+export default function GachaPieChart({ pool, counts, isActive, onClick, rankColors }) {
   const chartRef = useRef(null)
   const config = rankColors || DEFAULT_RANK_CONFIG
 

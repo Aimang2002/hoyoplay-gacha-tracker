@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react'
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import TitleBar from './components/TitleBar'
 import GachaPieChart from './components/GachaPieChart'
 import STimeline from './components/STimeline'
@@ -14,7 +14,6 @@ export default function App() {
   const [syncProgress, setSyncProgress] = useState(null)
   const [activePool, setActivePool] = useState(null)
   const [rankFilter, setRankFilter] = useState(null)
-  const [statsData, setStatsData] = useState({})
   const [timelineData, setTimelineData] = useState({})
   const [countData, setCountData] = useState({})
   const [poolCountsList, setPoolCountsList] = useState([])
@@ -87,15 +86,11 @@ export default function App() {
     const poolCounts = await window.electronAPI.getPoolCounts(uid, game)
     setPoolCountsList(poolCounts)
 
-    const newStats = {}
     const newTimeline = {}
     const newCounts = {}
 
     for (const pc of poolCounts) {
       const type = pc.gacha_type
-      const stats = await window.electronAPI.getGachaStats(uid, type, 3, game)
-      newStats[type] = stats
-
       const timeline = await window.electronAPI.getTimeline(uid, type, minRank, game)
       newTimeline[type] = timeline
 
@@ -103,7 +98,6 @@ export default function App() {
       newCounts[type] = counts
     }
 
-    setStatsData(newStats)
     setTimelineData(newTimeline)
     setCountData(newCounts)
   }, [currentUid, rankFilter, currentGame])
@@ -221,20 +215,24 @@ export default function App() {
 
     const targetGame = (result && result.game) || currentGame
     const targetName = GAME_CONFIG[targetGame].name
+    const switchedGame = targetGame !== currentGame
 
     if (!result || result.error) {
       // 失败时也切到实际检测到的游戏，避免错误信息指向用户并未在玩的那一款
-      if (targetGame !== currentGame) await handleGameSwitch(targetGame, { force: true })
+      if (switchedGame) await handleGameSwitch(targetGame, { force: true })
       alert(`同步失败: ${result ? result.error : '未知错误'}`)
       return
     }
 
-    if (targetGame !== currentGame) {
-      await handleGameSwitch(targetGame, { force: true })
+    // 切过游戏时，后面的加载必须用新游戏的首个 uid。
+    // 不能沿用闭包里的 currentUid —— 那是上一款游戏的 uid，查新游戏的表只会得到空结果。
+    let activeUid = currentUid
+    if (switchedGame) {
+      activeUid = await handleGameSwitch(targetGame, { force: true })
       showNotice(`检测到正在运行《${targetName}》，已自动切换到该游戏并完成同步`)
     }
 
-    const syncUid = result.uid
+    const syncUid = result.uid || activeUid
     if (syncUid) {
       setSwitchingUid(syncUid)
       setCurrentUid(syncUid)
@@ -247,10 +245,23 @@ export default function App() {
 
     await loadAccounts(targetGame)
     await loadIconMap(targetGame)
-    await loadStats(syncUid || currentUid, targetGame, rankForLoad)
-    await loadPity(syncUid || currentUid, targetGame)
-    await loadRankPity(syncUid || currentUid, rankForLoad, targetGame)
-    await loadLosses(syncUid || currentUid, targetGame)
+
+    // 该游戏没有任何账号可展示：渲染空态即可，不要拿旧 uid 去查新游戏的表
+    if (!syncUid) {
+      setTimelineData({})
+      setCountData({})
+      setPoolCountsList([])
+      setPityData({})
+      setRankPityData({})
+      setLossData({})
+      setSwitchingUid(null)
+      return
+    }
+
+    await loadStats(syncUid, targetGame, rankForLoad)
+    await loadPity(syncUid, targetGame)
+    await loadRankPity(syncUid, rankForLoad, targetGame)
+    await loadLosses(syncUid, targetGame)
     setSwitchingUid(null)
   }
 
@@ -258,7 +269,6 @@ export default function App() {
     if (uid === currentUid) return
     setSwitchingUid(uid)
     setCurrentUid(uid)
-    setStatsData({})
     setTimelineData({})
     setCountData({})
     setPoolCountsList([])
@@ -275,10 +285,11 @@ export default function App() {
   const [timelineReady, setTimelineReady] = useState(true)
 
   // force：同步后自动切换时使用。此时必须完成切换，不能被动画状态拦下
+  // 返回切换后该游戏的首个 uid，供调用方避免继续用上一款游戏的旧 uid
   const handleGameSwitch = async (newGame, options = {}) => {
     const force = !!options.force
-    if (newGame === currentGame) return
-    if (!force && slidePhase !== 'idle') return
+    if (newGame === currentGame) return currentUid
+    if (!force && slidePhase !== 'idle') return currentUid
     const direction = newGame === 'genshin' ? 'left' : 'right'
 
     setTimelineFade('hidden')
@@ -292,7 +303,6 @@ export default function App() {
     await new Promise(r => setTimeout(r, 450))
 
     setCurrentGame(newGame)
-    setStatsData({})
     setTimelineData({})
     setCountData({})
     setPoolCountsList([])
@@ -329,6 +339,8 @@ export default function App() {
     setTitleRoll('idle')
     setTimelineFade('visible')
     setTimelineReady(true)
+
+    return gameAccounts.length > 0 ? gameAccounts[0].uid : null
   }
 
   const [uidDropdownOpen, setUidDropdownOpen] = useState(false)
@@ -348,8 +360,6 @@ export default function App() {
     return () => document.removeEventListener('mousedown', handleClickOutside)
   }, [])
 
-  const currentAccount = accounts.find(a => a.uid === currentUid)
-
   // 当前卡池的保底判定规则（按池区分大小保底可判性、保底上限、是否显示捕获明光）；
   // 原神附带卡池相位表，用于命定值轮换判定
   const basePityRule = (gameConfig.pityRules || {})[activePool]
@@ -358,8 +368,9 @@ export default function App() {
     ? { ...basePityRule, phaseSchedule: gameConfig.phaseSchedule }
     : basePityRule
 
-  // 展示卡池 = 有记录的卡池（顺序按配置数组，配置外类型排在最后并兜底命名）
-  const displayPools = [...poolCountsList]
+  // 展示卡池 = 有记录的卡池（顺序按配置数组，配置外类型排在最后并兜底命名）。
+  // 必须 memo：这里每次渲染都会产生新数组，若直接传下去会让饼图无条件重建并重播动画。
+  const displayPools = useMemo(() => [...poolCountsList]
     .sort((a, b) => {
       const ia = GACHA_POOLS.findIndex(p => p.type === a.gacha_type)
       const ib = GACHA_POOLS.findIndex(p => p.type === b.gacha_type)
@@ -371,7 +382,7 @@ export default function App() {
     .map(pc => {
       const known = GACHA_POOLS.find(p => p.type === pc.gacha_type)
       return { type: pc.gacha_type, name: known ? known.name : `卡池 ${pc.gacha_type}` }
-    })
+    }), [poolCountsList, GACHA_POOLS])
 
   // 当前选中卡池无数据时，自动切到第一个有数据的卡池
   useEffect(() => {
@@ -382,6 +393,16 @@ export default function App() {
   }, [displayPools, activePool])
 
   const rankColors = gameConfig.rankConfig
+
+  // 每个卡池的计数值对象：稳定引用，避免饼图因对象重建而重播动画
+  const poolViewData = useMemo(() => displayPools.map(pool => {
+    const poolCounts = countData[pool.type] || {}
+    const counts = { total: poolCounts.total || 0 }
+    for (const rank of Object.keys(rankColors)) {
+      counts[`rank${rank}Count`] = poolCounts[`rank${rank}Count`] || 0
+    }
+    return { pool, counts }
+  }), [displayPools, countData, rankColors])
 
   const slideStyle = (() => {
     const outDuration = '0.45s'
@@ -569,25 +590,16 @@ export default function App() {
 
       <div className="content-area">
         <div className="pie-grid" style={{ ...slideStyle, gridTemplateColumns: `repeat(${Math.max(displayPools.length, 1)}, 1fr)` }}>
-          {displayPools.map(pool => {
-            const poolCounts = countData[pool.type] || {}
-            const counts = { total: poolCounts.total || 0 }
-            for (const [rank, config] of Object.entries(rankColors)) {
-              counts[`rank${rank}Count`] = poolCounts[`rank${rank}Count`] || 0
-            }
-
-            return (
-              <GachaPieChart
-                key={pool.type}
-                pool={pool}
-                stats={statsData[pool.type] || []}
-                counts={counts}
-                isActive={activePool === pool.type}
-                onClick={() => setActivePool(pool.type)}
-                rankColors={rankColors}
-              />
-            )
-          })}
+          {poolViewData.map(({ pool, counts }) => (
+            <GachaPieChart
+              key={pool.type}
+              pool={pool}
+              counts={counts}
+              isActive={activePool === pool.type}
+              onClick={() => setActivePool(pool.type)}
+              rankColors={rankColors}
+            />
+          ))}
         </div>
 
         <div className={`timeline-section ${timelineReady ? 'timeline-ready' : 'timeline-pending'}`} style={timelineFadeStyle}>

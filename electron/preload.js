@@ -9,6 +9,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getGachaStats: (uid, gachaType, minRank, game) => ipcRenderer.invoke('get-gacha-stats', uid, gachaType, minRank, game),
   getTimeline: (uid, gachaType, minRank, game) => ipcRenderer.invoke('get-timeline', uid, gachaType, minRank, game),
   getIconMap: (game) => ipcRenderer.invoke('get-icon-map', game),
+  getIconDataUrls: (urls) => ipcRenderer.invoke('get-icon-data-urls', urls),
   getGachaCount: (uid, gachaType, game) => ipcRenderer.invoke('get-gacha-count', uid, gachaType, game),
   getPoolCounts: (uid, game) => ipcRenderer.invoke('get-pool-counts', uid, game),
   getCurrentPity: (uid, gachaType, minRank, game) => ipcRenderer.invoke('get-current-pity', uid, gachaType, minRank, game),
