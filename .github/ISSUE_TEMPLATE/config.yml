@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 使用问题与答疑
+    url: https://github.com/Aimang2002/hoyoplay-gacha-tracker/discussions
+    about: 不知道怎么用、同步失败想先问问，请到这里，不要开 issue
+  - name: 安全或隐私问题
+    url: https://github.com/Aimang2002/hoyoplay-gacha-tracker/security/advisories/new
+    about: 请勿公开提交，走私密渠道
+  - name: 更新日志与下载
+    url: https://github.com/Aimang2002/hoyoplay-gacha-tracker/releases
+    about: 先确认你用的是最新版本
