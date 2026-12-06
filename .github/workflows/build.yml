@@ -1,0 +1,83 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Read version
+        id: meta
+        shell: pwsh
+        run: |
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          $version = $pkg.version
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "archive=release/HoyoPlay.Gacha.Tracker_v$version-X86-64.7z" >> $env:GITHUB_OUTPUT
+          Write-Host "package version: $version"
+
+      - name: Verify tag matches package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = '${{ github.ref_name }}'
+          $version = '${{ steps.meta.outputs.version }}'
+          if ($tag -ne "v$version") {
+            throw "Tag $tag does not match package.json version v$version"
+          }
+
+      - name: Build Windows package
+        env:
+          ELECTRON_CACHE: ${{ github.workspace }}\.cache
+        run: npm run build:win
+
+      - name: Create 7z archive
+        shell: pwsh
+        run: |
+          $sevenZip = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+          if (-not (Test-Path $sevenZip)) { $sevenZip = '7z' }
+          $archive = '${{ steps.meta.outputs.archive }}'
+          if (Test-Path $archive) { Remove-Item $archive -Force }
+          & $sevenZip a -t7z -mx=9 -mmt=on $archive 'release/win-unpacked/*'
+          if ($LASTEXITCODE -ne 0) { throw "7z failed with exit code $LASTEXITCODE" }
+          if (-not (Test-Path $archive)) { throw "archive was not created: $archive" }
+          Write-Host ("archive size: " + (Get-Item $archive).Length)
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HoyoPlay-Gacha-Tracker-${{ steps.meta.outputs.version }}
+          path: release/*.7z
+          if-no-files-found: error
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/*.7z
+          generate_release_notes: true
+          fail_on_unmatched_files: true
