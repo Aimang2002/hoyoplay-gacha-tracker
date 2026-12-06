@@ -87,7 +87,7 @@ jobs:
           Write-Host 'archive layout ok: executable at archive root'
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: HoyoPlay-Gacha-Tracker-${{ steps.meta.outputs.version }}
           path: release/*.7z
